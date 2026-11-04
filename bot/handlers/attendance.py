@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 
@@ -14,6 +15,7 @@ from aiogram.types import (
 )
 
 from bot.api_client import api_client
+from bot.utils import reply_prompt_markup, reply_prompt_text
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -39,8 +41,18 @@ class AttendanceSession:
     past_dates: list[str] = field(default_factory=list)
 
 
+@dataclass
+class PendingGuestNames:
+    """Attendance is already saved; this only waits for the optional reply with guest names."""
+    session: AttendanceSession
+    guest_count: int
+    prompt_id: int
+    summary_id: int
+
+
 # keyed by chat_id
 sessions: dict[int, AttendanceSession] = {}
+pending_names: dict[int, PendingGuestNames] = {}
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -123,7 +135,7 @@ def _members_text(session: AttendanceSession) -> str:
     )
 
 
-def _summary_text(session: AttendanceSession, guest_count: int) -> str:
+def _summary_text(session: AttendanceSession, guest_count: int, guest_names: list[str] | None = None) -> str:
     present = [m for m in session.members if m.is_present]
     lines = [
         f"✅ Відмітка за {_format_date(session.meeting_date)} збережена",
@@ -134,6 +146,8 @@ def _summary_text(session: AttendanceSession, guest_count: int) -> str:
         lines.append(f"  • {m.display_name}")
     if guest_count > 0:
         lines.append(f"\nГостей: {guest_count}")
+        for name in guest_names or []:
+            lines.append(f"  • {name}")
     lines.append(f"\nВсього на домашці: {len(present) + guest_count}")
     return "\n".join(lines)
 
@@ -180,6 +194,12 @@ def _guests_keyboard() -> InlineKeyboardMarkup:
     row2 = [InlineKeyboardButton(text=str(i), callback_data=f"att_guests_{i}") for i in range(6, 11)]
     cancel_row = [InlineKeyboardButton(text="❌ Скасувати", callback_data="att_cancel")]
     return InlineKeyboardMarkup(inline_keyboard=[row1, row2, cancel_row])
+
+
+def _skip_names_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Пропустити імена", callback_data="att_names_skip")],
+    ])
 
 
 # ── Entry point (used by command + scheduler) ─────────────────────────────────
@@ -358,7 +378,7 @@ async def cb_done(callback: CallbackQuery) -> None:
 # ── Guest count + save ────────────────────────────────────────────────────────
 
 @router.callback_query(F.data.startswith("att_guests_"))
-async def cb_guests(callback: CallbackQuery) -> None:
+async def cb_guests(callback: CallbackQuery, bot: Bot) -> None:
     chat_id = callback.message.chat.id
     session = sessions.pop(chat_id, None)
     if not session or session.state != "guests":
@@ -378,10 +398,87 @@ async def cb_guests(callback: CallbackQuery) -> None:
 
     try:
         await api_client.record_attendance(session.group_id, session.meeting_date, entries)
-        await api_client.save_attendance_meta(session.group_id, session.meeting_date, guest_count)
-        await callback.message.edit_text(_summary_text(session, guest_count))
+        await api_client.save_attendance_meta(
+            session.group_id, session.meeting_date, guest_count,
+            [] if guest_count == 0 else None,
+        )
     except Exception:
         logger.exception("Failed to save attendance for group %s", session.group_id)
         await callback.message.edit_text("❌ Помилка збереження. Спробуйте ще раз /attendance")
+        await callback.answer()
+        return
 
+    await _drop_pending_names(bot, chat_id)
+    if guest_count == 0:
+        await callback.message.edit_text(_summary_text(session, guest_count))
+    else:
+        await callback.message.edit_text(
+            _summary_text(session, guest_count), reply_markup=_skip_names_keyboard(),
+        )
+        prompt = await bot.send_message(
+            chat_id,
+            reply_prompt_text(
+                callback.message.chat, callback.from_user,
+                "напишіть імена гостей, кожне з нового рядка:",
+            ),
+            parse_mode="HTML",
+            reply_markup=reply_prompt_markup("Імена гостей…"),
+        )
+        pending_names[chat_id] = PendingGuestNames(
+            session, guest_count, prompt.message_id, callback.message.message_id,
+        )
     await callback.answer()
+
+
+# ── Guest names (optional, attendance is already saved) ───────────────────────
+
+async def _drop_pending_names(bot: Bot, chat_id: int) -> PendingGuestNames | None:
+    pending = pending_names.pop(chat_id, None)
+    if pending:
+        try:
+            await bot.delete_message(chat_id, pending.prompt_id)
+        except Exception:
+            pass
+    return pending
+
+
+@router.callback_query(F.data == "att_names_skip")
+async def cb_skip_names(callback: CallbackQuery, bot: Bot) -> None:
+    await _drop_pending_names(bot, callback.message.chat.id)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.answer()
+
+
+def _answers_names_prompt(message: Message) -> bool:
+    pending = pending_names.get(message.chat.id)
+    reply = message.reply_to_message
+    return bool(pending and reply and reply.message_id == pending.prompt_id)
+
+
+@router.message(_answers_names_prompt)
+async def receive_guest_names(message: Message, bot: Bot) -> None:
+    chat_id = message.chat.id
+    pending = pending_names[chat_id]
+    names = [n.strip() for n in re.split(r"[\n,]", message.text or "") if n.strip()]
+    if not names:
+        return
+
+    guest_count = max(pending.guest_count, len(names))
+    session = pending.session
+    try:
+        await api_client.save_attendance_meta(session.group_id, session.meeting_date, guest_count, names)
+    except Exception:
+        logger.exception("Failed to save guest names for group %s", session.group_id)
+        # The text and the prompt stay in the chat so it can be sent again.
+        await message.reply("Не вдалося зберегти імена. Спробуйте ще раз.")
+        return
+
+    await _drop_pending_names(bot, chat_id)
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    await bot.edit_message_text(
+        chat_id=chat_id, message_id=pending.summary_id,
+        text=_summary_text(session, guest_count, names),
+    )

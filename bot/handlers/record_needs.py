@@ -20,10 +20,10 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Chat, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
+from aiogram.types import CallbackQuery, Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from bot.api_client import api_client
-from bot.utils import find_admin_by_telegram
+from bot.utils import find_admin_by_telegram, reply_prompt_markup, reply_prompt_text
 
 router = Router()
 logger = logging.getLogger(__name__)
@@ -100,6 +100,16 @@ async def _build_candidates(group_id: int, meeting_date: str) -> tuple[list[dict
         out.append({"tc": tc, "id": mid, "name": full, "telegram": m.get("telegram") or ""})
 
     out.sort(key=lambda c: c["name"].lower())
+
+    # Guests named when attendance was marked. They have no CRM record, so "id" is only their
+    # position here: it identifies the button and is never sent to the API.
+    try:
+        guest_names = (await api_client.get_attendance_meta(group_id, meeting_date)).get("guestNames") or []
+    except Exception:
+        logger.exception("Failed to fetch guest names")
+        guest_names = []
+    out.extend({"tc": "g", "id": i, "name": name, "telegram": ""} for i, name in enumerate(guest_names))
+
     return out, has_attendance
 
 
@@ -121,8 +131,9 @@ def _picker_kb(sid: str, candidates: list[dict], recorded_keys: set[tuple]) -> I
     row: list[InlineKeyboardButton] = []
     for c in candidates:
         mark = "✓ " if (c["tc"], c["id"]) in recorded_keys else ""
+        suffix = " (гість)" if c["tc"] == "g" else ""
         row.append(InlineKeyboardButton(
-            text=f"{mark}{c['name']}",
+            text=f"{mark}{c['name']}{suffix}",
             callback_data=f"rn_pk_{sid}_{c['tc']}_{c['id']}",
         ))
         if len(row) == 2:
@@ -137,25 +148,13 @@ def _picker_kb(sid: str, candidates: list[dict], recorded_keys: set[tuple]) -> I
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _force_reply(placeholder: str) -> ForceReply:
-    # Selective: only the mentioned user gets the reply field opened, so nobody else's typing
-    # is redirected to this prompt. Anyone can still answer by replying manually, and a reply
-    # to the bot reaches it even with Group Privacy on.
-    return ForceReply(selective=True, input_field_placeholder=placeholder)
-
-
 async def _send_prompt(
     bot: Bot, session: dict, chat: Chat, user: User, action: str, placeholder: str, pick: dict | None,
 ) -> None:
     """Ask for input in its own message. The answer is matched by replying to this message."""
-    action = html.escape(action)
-    if chat.type == "private":
-        text = action[0].upper() + action[1:]
-    else:
-        mention = f'<a href="tg://user?id={user.id}">{html.escape(user.first_name)}</a>'
-        text = f"{mention}, {action}\n<i>Написати може будь-хто: відповідайте на це повідомлення.</i>"
     prompt = await bot.send_message(
-        chat.id, text, parse_mode="HTML", reply_markup=_force_reply(placeholder),
+        chat.id, reply_prompt_text(chat, user, action),
+        parse_mode="HTML", reply_markup=reply_prompt_markup(placeholder),
     )
     session["prompts"][prompt.message_id] = pick
 
@@ -460,7 +459,7 @@ async def receive_prompt_answer(message: Message, bot: Bot, rn_session: dict, pr
     if ACTIVE_SESSIONS.get(chat_id) is not session:  # finished while saving: the picker is now the report
         return
 
-    recorded_keys = {(r["tc"], r["id"]) for r in session["recorded"] if r["tc"] in ("p", "u")}
+    recorded_keys = {(r["tc"], r["id"]) for r in session["recorded"] if r["id"] is not None}
     try:
         await bot.edit_message_text(
             chat_id=chat_id, message_id=session["msg_id"],

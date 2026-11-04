@@ -168,13 +168,17 @@ class ApiClient:
             },
         )
 
+    async def get_attendance_meta(self, group_id: int, date: str) -> dict:
+        return await self._get("/api/v1/attendance/meta", params={"groupId": group_id, "date": date})
+
     async def save_attendance_meta(
-        self, group_id: int, meeting_date: str, guest_count: int
+        self, group_id: int, meeting_date: str, guest_count: int, guest_names: list[str] | None = None,
     ) -> None:
-        await self._post(
-            "/api/v1/attendance/meta",
-            json={"homeGroupId": group_id, "meetingDate": meeting_date, "guestCount": guest_count},
-        )
+        """guest_names=None keeps the stored names, [] clears them."""
+        payload: dict = {"homeGroupId": group_id, "meetingDate": meeting_date, "guestCount": guest_count}
+        if guest_names is not None:
+            payload["guestNames"] = guest_names
+        await self._post("/api/v1/attendance/meta", json=payload)
 
     async def get_plan_templates(self) -> list:
         return await self._get("/api/v1/plan-templates")
