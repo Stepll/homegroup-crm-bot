@@ -149,9 +149,12 @@ In-memory кеш `_SYNCED_CHAT_IDS: dict[str, int]` запобігає повт�
 
 **record_needs.py** — запис потреб після зустрічі:
 - Запускається з: `/record_needs` (груповий чат), `hg_record_needs` callback (приват), авто (scheduler)
-- `ACTIVE_SESSIONS: dict[chat_id, {sid, msg_id, user_id}]` — одна сесія на чат
+- `ACTIVE_SESSIONS: dict[chat_id, session]` — одна сесія на чат, не FSM: будь-хто в чаті може
+  натискати будь-яку кнопку і відповідати на будь-який запит, не обов'язково той самий користувач
 - **ForceReply pattern** (обхід Group Privacy mode): для введення тексту бот надсилає окреме
-  `ForceReply(selective=True)` повідомлення. `_clear_prompt(bot, chat_id, state)` видаляє його.
+  `ForceReply(selective=True)` повідомлення зі згадкою того, хто натиснув. Відкритих запитів може бути
+  кілька (`session["prompts"]: {prompt_msg_id: pick}`). Людину визначає те, на який запит відповіли.
+  У групі рахується тільки reply, у приваті ще й звичайний текст (на найновіший запит)
 - Picker: список членів з ✓ для вже записаних; кнопки "Гість", "Готово", "Скасувати"
 - Звіт: групується по людях, telegram-посилання через `t.me/{username}`
 - `meeting_date`: `prevScheduledMeetingDate` або `lastMeetingDate` або today
@@ -222,9 +225,8 @@ In-memory кеш `_SYNCED_CHAT_IDS: dict[str, int]` запобігає повт�
 
 ### ForceReply pattern (record_needs.py — груповий чат)
 Group Privacy mode блокує plain text у груповому чаті. Рішення: бот надсилає окреме
-`ForceReply(selective=True)` повідомлення, яке змушує юзера відповісти. Відповідь видно боту
-навіть у закритому груповому чаті. `prompt_msg_id` зберігається в FSM state.
-`_clear_prompt(bot, chat_id, state)` видаляє prompt перед наступним кроком.
+`ForceReply(selective=True)` повідомлення, яке відкриває поле відповіді згаданому юзеру. Відповідь
+видно боту навіть у закритому груповому чаті. Запити зберігаються в сесії чату, а не в FSM state.
 
 ### Пріоритет дати зустрічі
 `meeting_date = cabinet.get("prevScheduledMeetingDate") or cabinet.get("lastMeetingDate")`

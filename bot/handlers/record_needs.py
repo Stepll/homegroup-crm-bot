@@ -5,6 +5,9 @@ Entry points:
 1. /record_needs slash command in leader (group) chat
 2. Auto-trigger 30 min before meetingEndTime — sent to leader chat
 3. "Записати потреби" button in private chat (from Домашка inline menu) → report stays private
+
+The session belongs to the chat, not to a user: anyone in the chat can press any button or
+answer any prompt, so one person may pick a member while another writes the need.
 """
 from __future__ import annotations
 
@@ -14,10 +17,10 @@ import secrets
 from datetime import date, datetime
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Chat, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from bot.api_client import api_client
 from bot.utils import find_admin_by_telegram
@@ -26,13 +29,11 @@ router = Router()
 logger = logging.getLogger(__name__)
 
 
-class RecordNeedsStates(StatesGroup):
-    waiting_guest_name = State()
-    waiting_need_text = State()
-
-
-# chat_id → {sid: str, msg_id: int, user_id: int | None}
-# Active session per chat (only one prompt visible at a time per chat).
+# chat_id → session. One session per chat. Fields:
+#   sid, msg_id: the picker message and the id that ties its buttons to this session
+#   prompts: {prompt message id: pick}, the ForceReply prompts still awaiting an answer.
+#            pick is the person the need is for, or None when the prompt asks for a guest name.
+#   group_id, meeting_date, candidates, recorded, has_attendance: set once recording starts
 ACTIVE_SESSIONS: dict[int, dict] = {}
 
 INITIAL_TEXT = "<b>Записати потреби членів домашки?</b>"
@@ -137,21 +138,39 @@ def _picker_kb(sid: str, candidates: list[dict], recorded_keys: set[tuple]) -> I
 
 
 def _force_reply(placeholder: str) -> ForceReply:
-    # selective so only the starter sees the reply prompt (group chats);
-    # bypasses bot privacy mode because the user's reply targets the bot.
+    # Selective: only the mentioned user gets the reply field opened, so nobody else's typing
+    # is redirected to this prompt. Anyone can still answer by replying manually, and a reply
+    # to the bot reaches it even with Group Privacy on.
     return ForceReply(selective=True, input_field_placeholder=placeholder)
 
 
-async def _clear_prompt(bot: Bot, chat_id: int, state: FSMContext) -> None:
-    """Delete any pending ForceReply prompt message tracked in FSM data."""
-    data = await state.get_data()
-    pmsg = data.get("prompt_msg_id")
-    if pmsg:
-        try:
-            await bot.delete_message(chat_id, pmsg)
-        except Exception:
-            pass
-        await state.update_data(prompt_msg_id=None)
+async def _send_prompt(
+    bot: Bot, session: dict, chat: Chat, user: User, action: str, placeholder: str, pick: dict | None,
+) -> None:
+    """Ask for input in its own message. The answer is matched by replying to this message."""
+    action = html.escape(action)
+    if chat.type == "private":
+        text = action[0].upper() + action[1:]
+    else:
+        mention = f'<a href="tg://user?id={user.id}">{html.escape(user.first_name)}</a>'
+        text = f"{mention}, {action}\n<i>Написати може будь-хто: відповідайте на це повідомлення.</i>"
+    prompt = await bot.send_message(
+        chat.id, text, parse_mode="HTML", reply_markup=_force_reply(placeholder),
+    )
+    session["prompts"][prompt.message_id] = pick
+
+
+async def _discard_prompt(bot: Bot, chat_id: int, session: dict, prompt_id: int) -> None:
+    session["prompts"].pop(prompt_id, None)
+    try:
+        await bot.delete_message(chat_id, prompt_id)
+    except Exception:
+        pass
+
+
+async def _clear_prompts(bot: Bot, chat_id: int, session: dict) -> None:
+    for prompt_id in list(session["prompts"]):
+        await _discard_prompt(bot, chat_id, session, prompt_id)
 
 
 def _picker_text(meeting_date: str | None, has_attendance: bool) -> str:
@@ -168,11 +187,13 @@ async def _send_initial(
 ) -> tuple[str, int]:
     """Send/edit initial prompt. Returns (sid, msg_id). Deduplicates old prompt in same chat."""
     prior = ACTIVE_SESSIONS.get(chat_id)
-    if prior and prior.get("msg_id") and prior["msg_id"] != edit_message_id:
-        try:
-            await bot.delete_message(chat_id, prior["msg_id"])
-        except Exception:
-            pass
+    if prior:
+        await _clear_prompts(bot, chat_id, prior)
+        if prior["msg_id"] != edit_message_id:
+            try:
+                await bot.delete_message(chat_id, prior["msg_id"])
+            except Exception:
+                pass
 
     sid = _new_sid()
 
@@ -188,7 +209,7 @@ async def _send_initial(
         )
         msg_id = sent.message_id
 
-    ACTIVE_SESSIONS[chat_id] = {"sid": sid, "msg_id": msg_id, "user_id": None}
+    ACTIVE_SESSIONS[chat_id] = {"sid": sid, "msg_id": msg_id, "prompts": {}}
     return sid, msg_id
 
 
@@ -234,44 +255,39 @@ async def cb_record_needs_private(callback: CallbackQuery, bot: Bot) -> None:
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def _check_session(callback: CallbackQuery, sid: str) -> bool:
-    return ACTIVE_SESSIONS.get(callback.message.chat.id, {}).get("sid") == sid
-
-
-async def _check_starter(callback: CallbackQuery, state: FSMContext) -> bool:
-    data = await state.get_data()
-    starter = data.get("starter_user_id")
-    if starter is None:
-        return True  # not yet claimed
-    return starter == callback.from_user.id
+def _get_session(callback: CallbackQuery, sid: str) -> dict | None:
+    session = ACTIVE_SESSIONS.get(callback.message.chat.id)
+    return session if session and session["sid"] == sid else None
 
 
 # ── Initial: Cancel / Start ────────────────────────────────────────────────────
 
 @router.callback_query(F.data.startswith("rn_can_"))
-async def cb_cancel(callback: CallbackQuery, bot: Bot, state: FSMContext) -> None:
+async def cb_cancel(callback: CallbackQuery, bot: Bot) -> None:
     sid = callback.data.split("_", 2)[2]
-    if not _check_session(callback, sid):
+    session = _get_session(callback, sid)
+    if not session:
         await callback.answer("Цей запис вже завершено.", show_alert=True)
         return
-    if not await _check_starter(callback, state):
-        await callback.answer("Тільки той хто розпочав може закрити.", show_alert=True)
-        return
-    await _clear_prompt(bot, callback.message.chat.id, state)
+    chat_id = callback.message.chat.id
+    ACTIVE_SESSIONS.pop(chat_id, None)
+    await _clear_prompts(bot, chat_id, session)
     try:
-        await bot.delete_message(callback.message.chat.id, callback.message.message_id)
+        await bot.delete_message(chat_id, callback.message.message_id)
     except Exception:
         pass
-    ACTIVE_SESSIONS.pop(callback.message.chat.id, None)
-    await state.clear()
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("rn_go_"))
-async def cb_start(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_start(callback: CallbackQuery) -> None:
     sid = callback.data.split("_", 2)[2]
-    if not _check_session(callback, sid):
+    session = _get_session(callback, sid)
+    if not session:
         await callback.answer("Цей запис вже завершено.", show_alert=True)
+        return
+    if "candidates" in session:  # someone else has already started it
+        await callback.answer()
         return
 
     chat_id = callback.message.chat.id
@@ -309,18 +325,17 @@ async def cb_start(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer("У домашці немає членів.", show_alert=True)
         return
 
-    ACTIVE_SESSIONS[chat_id] = {"sid": sid, "msg_id": callback.message.message_id, "user_id": callback.from_user.id}
+    # Two people can press Start together: the first to get here wins, and it must not
+    # reset a list of needs that recording has already added to.
+    if "candidates" in session or ACTIVE_SESSIONS.get(chat_id) is not session:
+        await callback.answer()
+        return
 
-    await state.update_data(
-        sid=sid,
+    session.update(
         group_id=group_id,
         meeting_date=meeting_date,
         candidates=candidates,
         recorded=[],
-        starter_user_id=callback.from_user.id,
-        msg_id=callback.message.message_id,
-        chat_id=chat_id,
-        is_private=is_private,
         has_attendance=has_attendance,
     )
 
@@ -332,23 +347,20 @@ async def cb_start(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-# ── Pick member / guest / back / done ──────────────────────────────────────────
+# ── Pick member / guest / done ─────────────────────────────────────────────────
 
 @router.callback_query(F.data.startswith("rn_pk_"))
-async def cb_pick(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+async def cb_pick(callback: CallbackQuery, bot: Bot) -> None:
     parts = callback.data.split("_")
     # rn_pk_{sid}_{tc}_{id}
     sid, tc, mid = parts[2], parts[3], int(parts[4])
-    if not _check_session(callback, sid):
+    session = _get_session(callback, sid)
+    if not session:
         await callback.answer("Цей запис вже завершено.", show_alert=True)
         return
-    if not await _check_starter(callback, state):
-        await callback.answer("Тільки той хто розпочав запис може додавати потреби.", show_alert=True)
-        return
 
-    data = await state.get_data()
     candidate = next(
-        (c for c in data.get("candidates", []) if c["tc"] == tc and c["id"] == mid),
+        (c for c in session.get("candidates", []) if c["tc"] == tc and c["id"] == mid),
         None,
     )
     if candidate is None:
@@ -356,154 +368,135 @@ async def cb_pick(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
         return
 
     chat_id = callback.message.chat.id
-    await _clear_prompt(bot, chat_id, state)
+    # A repeat tap on the same person replaces their prompt; other people's prompts stay open.
+    for prompt_id, pick in list(session["prompts"].items()):
+        if pick and pick["tc"] == tc and pick["id"] == mid:
+            await _discard_prompt(bot, chat_id, session, prompt_id)
 
     name = candidate["name"]
-    prompt = await bot.send_message(
-        chat_id,
-        f"Введіть потребу для {name}:",
-        reply_markup=_force_reply("Текст потреби…"),
-    )
-    await state.set_state(RecordNeedsStates.waiting_need_text)
-    await state.update_data(
-        current_pick={
-            "tc": tc, "id": mid, "name": name,
-            "telegram": candidate.get("telegram") or "",
-        },
-        prompt_msg_id=prompt.message_id,
+    await _send_prompt(
+        bot, session, callback.message.chat, callback.from_user,
+        f"введіть потребу для {name}:", "Текст потреби…",
+        {"tc": tc, "id": mid, "name": name, "telegram": candidate.get("telegram") or ""},
     )
     await callback.answer()
 
 
 @router.callback_query(F.data.startswith("rn_gu_"))
-async def cb_guest(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+async def cb_guest(callback: CallbackQuery, bot: Bot) -> None:
     sid = callback.data.split("_", 2)[2]
-    if not _check_session(callback, sid):
+    session = _get_session(callback, sid)
+    if not session:
         await callback.answer("Цей запис вже завершено.", show_alert=True)
         return
-    if not await _check_starter(callback, state):
-        await callback.answer("Тільки той хто розпочав запис може додавати потреби.", show_alert=True)
-        return
 
-    chat_id = callback.message.chat.id
-    await _clear_prompt(bot, chat_id, state)
-
-    prompt = await bot.send_message(
-        chat_id, "Введіть імʼя гостя:",
-        reply_markup=_force_reply("Імʼя гостя…"),
+    await _send_prompt(
+        bot, session, callback.message.chat, callback.from_user,
+        "введіть імʼя гостя:", "Імʼя гостя…", None,
     )
-    await state.set_state(RecordNeedsStates.waiting_guest_name)
-    await state.update_data(prompt_msg_id=prompt.message_id)
     await callback.answer()
 
 
-@router.message(RecordNeedsStates.waiting_guest_name)
-async def receive_guest_name(message: Message, state: FSMContext, bot: Bot) -> None:
-    data = await state.get_data()
-    if message.from_user.id != data.get("starter_user_id"):
-        return
-    chat_id = data.get("chat_id") or message.chat.id
+async def _answers_prompt(message: Message, state: FSMContext) -> dict | bool:
+    """Matches a message that answers an open prompt and passes on which one.
 
-    await _clear_prompt(bot, chat_id, state)
-    try:
-        await bot.delete_message(message.chat.id, message.message_id)
-    except Exception:
-        pass
+    In groups only a direct reply counts, so ordinary chat is never taken for a need. In a
+    private chat plain text answers the newest prompt too, unless the user has since entered
+    another flow, whose text input this must not capture.
+    """
+    session = ACTIVE_SESSIONS.get(message.chat.id)
+    if not session or not session["prompts"]:
+        return False
 
-    name = (message.text or "").strip()
-    if not name:
-        return
+    if message.reply_to_message:
+        prompt_id = message.reply_to_message.message_id
+        if prompt_id not in session["prompts"]:
+            return False
+    elif message.chat.type == "private" and await state.get_state() is None:
+        prompt_id = max(session["prompts"])
+    else:
+        return False
 
-    prompt = await bot.send_message(
-        chat_id, f"Введіть потребу для {name}:",
-        reply_markup=_force_reply("Текст потреби…"),
-    )
-    await state.set_state(RecordNeedsStates.waiting_need_text)
-    await state.update_data(
-        current_pick={"tc": "g", "id": None, "name": name, "telegram": ""},
-        prompt_msg_id=prompt.message_id,
-    )
+    return {"rn_session": session, "prompt_id": prompt_id}
 
 
-@router.message(RecordNeedsStates.waiting_need_text)
-async def receive_need_text(message: Message, state: FSMContext, bot: Bot) -> None:
-    data = await state.get_data()
-    if message.from_user.id != data.get("starter_user_id"):
-        return
-    msg_id = data.get("msg_id")
-    chat_id = data.get("chat_id") or message.chat.id
-    sid = data.get("sid")
-    group_id = data.get("group_id")
-    current = data.get("current_pick")
-    candidates = data.get("candidates", [])
-    has_attendance = bool(data.get("has_attendance", True))
-    meeting_date = data.get("meeting_date")
-
-    await _clear_prompt(bot, chat_id, state)
-    try:
-        await bot.delete_message(message.chat.id, message.message_id)
-    except Exception:
-        pass
-
+@router.message(_answers_prompt)
+async def receive_prompt_answer(message: Message, bot: Bot, rn_session: dict, prompt_id: int) -> None:
+    session = rn_session
+    chat_id = message.chat.id
     text = (message.text or "").strip()
-    if not text or not current or not msg_id:
+    if not text:
+        return
+
+    pick = session["prompts"][prompt_id]
+
+    if pick is None:  # the answer is a guest's name, the need itself comes next
+        await _discard_prompt(bot, chat_id, session, prompt_id)
+        await _delete_answer(message)
+        await _send_prompt(
+            bot, session, message.chat, message.from_user,
+            f"введіть потребу для {text}:", "Текст потреби…",
+            {"tc": "g", "id": None, "name": text, "telegram": ""},
+        )
         return
 
     try:
-        await api_client.create_need(group_id, {
-            "subjectName": current["name"],
+        await api_client.create_need(session["group_id"], {
+            "subjectName": pick["name"],
             "description": text,
-            "personId": current["id"] if current["tc"] == "p" else None,
-            "userId": current["id"] if current["tc"] == "u" else None,
+            "personId": pick["id"] if pick["tc"] == "p" else None,
+            "userId": pick["id"] if pick["tc"] == "u" else None,
         })
     except Exception:
         logger.exception("Failed to create need")
+        # The text and the prompt stay in the chat so it can be sent again.
+        await message.reply("Не вдалося зберегти потребу. Спробуйте ще раз.")
         return
 
-    recorded = list(data.get("recorded", []))
-    recorded.append({
-        "tc": current["tc"],
-        "id": current["id"],
-        "name": current["name"],
-        "telegram": current.get("telegram") or "",
-        "description": text,
-    })
+    session["recorded"].append({**pick, "description": text})
+    await _discard_prompt(bot, chat_id, session, prompt_id)
+    await _delete_answer(message)
 
-    await state.set_state(state=None)
-    await state.update_data(recorded=recorded, current_pick=None)
+    if ACTIVE_SESSIONS.get(chat_id) is not session:  # finished while saving: the picker is now the report
+        return
 
-    recorded_keys = {(r["tc"], r["id"]) for r in recorded if r["tc"] in ("p", "u")}
-    await bot.edit_message_text(
-        chat_id=chat_id, message_id=msg_id,
-        text=_picker_text(meeting_date, has_attendance),
-        parse_mode="HTML",
-        reply_markup=_picker_kb(sid, candidates, recorded_keys),
-    )
+    recorded_keys = {(r["tc"], r["id"]) for r in session["recorded"] if r["tc"] in ("p", "u")}
+    try:
+        await bot.edit_message_text(
+            chat_id=chat_id, message_id=session["msg_id"],
+            text=_picker_text(session["meeting_date"], session["has_attendance"]),
+            parse_mode="HTML",
+            reply_markup=_picker_kb(session["sid"], session["candidates"], recorded_keys),
+        )
+    except TelegramBadRequest as e:
+        # A second need for an already ticked person leaves the picker unchanged.
+        if "message is not modified" not in str(e):
+            raise
+
+
+async def _delete_answer(message: Message) -> None:
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("rn_dn_"))
-async def cb_done(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+async def cb_done(callback: CallbackQuery, bot: Bot) -> None:
     sid = callback.data.split("_", 2)[2]
-    if not _check_session(callback, sid):
+    session = _get_session(callback, sid)
+    if not session:
         await callback.answer("Цей запис вже завершено.", show_alert=True)
         return
-    if not await _check_starter(callback, state):
-        await callback.answer("Тільки той хто розпочав запис.", show_alert=True)
-        return
 
-    data = await state.get_data()
-    meeting_date = data.get("meeting_date")
-    recorded = data.get("recorded", [])
+    chat_id = callback.message.chat.id
+    ACTIVE_SESSIONS.pop(chat_id, None)
+    await _clear_prompts(bot, chat_id, session)
 
-    await _clear_prompt(bot, callback.message.chat.id, state)
-
-    report_text = _build_report(meeting_date, recorded)
     await callback.message.edit_text(
-        report_text, parse_mode="HTML", disable_web_page_preview=True
+        _build_report(session.get("meeting_date"), session.get("recorded", [])),
+        parse_mode="HTML", disable_web_page_preview=True,
     )
-
-    ACTIVE_SESSIONS.pop(callback.message.chat.id, None)
-    await state.clear()
     await callback.answer("Готово")
 
 
