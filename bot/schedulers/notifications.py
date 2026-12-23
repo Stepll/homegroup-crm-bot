@@ -74,8 +74,7 @@ async def check_auto_attendance(bot: Bot) -> None:
 
     for group in groups:
         tg_id = group.get("telegramGroupId")
-        meeting_time = group.get("meetingTime")
-        if not tg_id or not meeting_time:
+        if not tg_id:
             continue
 
         # Auto-attendance fires AFTER the meeting (meetingTime + 60 min).
@@ -89,6 +88,8 @@ async def check_auto_attendance(bot: Bot) -> None:
         if not prev_meeting_date or prev_meeting_date != today_str:
             continue
 
+        # A moved meeting may start at another time than the group's usual one
+        meeting_time = cabinet.get("prevScheduledMeetingTime") or group.get("meetingTime") or ""
         try:
             h, m = map(int, meeting_time.split(":"))
         except Exception:
@@ -133,8 +134,8 @@ def _event_matches(event: dict, target: date) -> bool:
         return False
 
 
-async def notify_upcoming_events(bot: Bot) -> None:
-    today = date.today()
+async def notify_upcoming_events(bot: Bot, only_chat_id: int | None = None) -> None:
+    today = datetime.now(KYIV).date()
     in_7 = today + timedelta(days=7)
 
     try:
@@ -145,7 +146,7 @@ async def notify_upcoming_events(bot: Bot) -> None:
 
     for group in groups:
         tg_id = group.get("telegramGroupId")
-        if not tg_id:
+        if not tg_id or (only_chat_id is not None and str(tg_id) != str(only_chat_id)):
             continue
 
         try:
@@ -175,7 +176,9 @@ async def notify_upcoming_events(bot: Bot) -> None:
                 logger.exception("Failed to send event notification to %s", tg_id)
 
 
-async def check_conflicts(bot: Bot, force: bool = False) -> None:
+async def check_conflicts(bot: Bot, force: bool = False, only_chat_id: int | None = None) -> None:
+    from bot.handlers.reschedule import conflict_keyboard
+
     try:
         groups = await api_client.get_groups()
     except Exception:
@@ -184,7 +187,7 @@ async def check_conflicts(bot: Bot, force: bool = False) -> None:
 
     for group in groups:
         tg_id = group.get("telegramGroupId")
-        if not tg_id:
+        if not tg_id or (only_chat_id is not None and str(tg_id) != str(only_chat_id)):
             continue
 
         try:
@@ -212,7 +215,9 @@ async def check_conflicts(bot: Bot, force: bool = False) -> None:
                 names = ", ".join(c.get("title", "?") for c in conflicts)
                 await bot.send_message(
                     int(tg_id),
-                    f"⚠️ Накладка в розкладі — домашка перетинається з: {names}",
+                    f"⚠️ Накладка в розкладі — домашка {date.fromisoformat(meeting_date):%d.%m} "
+                    f"перетинається з: {names}",
+                    reply_markup=conflict_keyboard(meeting_date),
                 )
                 _conflict_state[key] = "conflicted"
                 _save_conflict_state()
@@ -245,8 +250,7 @@ async def check_record_needs_prompt(bot: Bot) -> None:
 
     for group in groups:
         tg_id = group.get("telegramGroupId")
-        end_time = group.get("meetingEndTime")
-        if not tg_id or not end_time:
+        if not tg_id or not group.get("meetingEndTime"):
             continue
 
         try:
@@ -257,6 +261,7 @@ async def check_record_needs_prompt(bot: Bot) -> None:
         if not prev_meeting_date or prev_meeting_date != today_str:
             continue
 
+        end_time = cabinet.get("prevScheduledMeetingEndTime") or group["meetingEndTime"]
         try:
             h, m = map(int, end_time.split(":"))
         except Exception:

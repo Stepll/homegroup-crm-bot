@@ -1,6 +1,7 @@
 import html
 import logging
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
@@ -206,8 +207,8 @@ def _settings_edit_kb() -> InlineKeyboardMarkup:
 
 def _day_kb() -> InlineKeyboardMarkup:
     rows = [
-        [InlineKeyboardButton(text=label, callback_data=f"hg_day_{key}")]
-        for key, label in MEETING_DAYS.items()
+        [InlineKeyboardButton(text=label, callback_data=f"hg_day_{label}")]
+        for label in MEETING_DAYS.values()  # the CRM stores Ukrainian day names
     ]
     rows.append([InlineKeyboardButton(text="← Назад", callback_data="hg_edit")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
@@ -432,14 +433,21 @@ async def receive_new_date(message: Message, state: FSMContext) -> None:
     _, group_id = result
 
     try:
-        date_iso = datetime.strptime(message.text.strip(), "%d.%m.%Y").strftime("%Y-%m-%d")
+        new_date = datetime.strptime((message.text or "").strip(), "%d.%m.%Y").date()
     except ValueError:
         await message.answer("Невірний формат. Введіть дату у форматі дд.мм.рррр:")
         await state.set_state(HGStates.waiting_new_date)
         return
 
+    if new_date < datetime.now(ZoneInfo("Europe/Kyiv")).date():
+        await message.answer("Ця дата вже минула. Введіть іншу дату у форматі дд.мм.рррр:")
+        await state.set_state(HGStates.waiting_new_date)
+        return
+
     try:
-        await api_client.set_next_meeting(group_id, date_iso)
+        current = (await api_client.get_cabinet(group_id)).get("nextMeetingDate")
+        new_iso = new_date.isoformat()
+        await api_client.set_next_meeting(group_id, new_iso, current or new_iso)
     except Exception:
         logger.exception("Failed to set next meeting")
         await message.answer("Помилка збереження. Спробуйте ще раз.")

@@ -17,16 +17,19 @@ GROUP_START_TEXT = (
     "<b>📋 Команди в чаті лідерів</b>\n"
     "• /plan — план наступної зустрічі\n"
     "• /attendance — відмітити присутніх\n"
+    "• /reschedule — перенести наступну домашку на інший день\n"
     "• /stats — статистика відвідуваності за 1/3/6 місяців\n"
     "• /record_needs — записати потреби домашки після зустрічі\n"
     "• /anon_poll — запустити анонімний збір повідомлень до кінця дня\n\n"
     "<b>🔔 Автоматичні сповіщення</b>\n"
     "• За 7 днів до події і в день події — нагадування\n"
-    "• Попередження про накладку зустрічі з іншою подією + сповіщення коли виправлено\n"
+    "• Попередження про накладку зустрічі з іншою подією (з кнопкою для перенесення) + сповіщення коли виправлено\n"
     "• Через годину після початку зустрічі — запит на відмітку присутніх\n"
     "• За 30 хв до зазначеного кінця домашки — запит на запис потреб\n\n"
     "<i>Кожен тип сповіщення можна вимкнути в кабінеті домашки.</i>"
 )
+
+GROUP_ONLY_TEXT = "Ця команда працює тільки в груповому чаті лідерів."
 
 PRIVATE_KNOWN_TEXT = (
     "Привіт, {name}! Я тебе знаю — ти підключений до HomeGroup CRM.\n\n"
@@ -106,13 +109,19 @@ async def cmd_help(message: Message) -> None:
 
 @router.message(Command("test_notify"))
 async def cmd_test_notify(message: Message, bot: Bot) -> None:
+    if message.chat.type == "private":
+        await message.answer(GROUP_ONLY_TEXT)
+        return
     await message.answer("Запускаю сповіщення про події за сьогодні...")
-    await notify_upcoming_events(bot)
+    await notify_upcoming_events(bot, only_chat_id=message.chat.id)
     await message.answer("Готово.")
 
 
 @router.message(Command("test_conflict"))
 async def cmd_test_conflict(message: Message, bot: Bot) -> None:
+    if message.chat.type == "private":
+        await message.answer(GROUP_ONLY_TEXT)
+        return
     await message.answer("Перевіряю накладки в розкладі (force)...")
-    await check_conflicts(bot, force=True)
+    await check_conflicts(bot, force=True, only_chat_id=message.chat.id)
     await message.answer("Готово.")

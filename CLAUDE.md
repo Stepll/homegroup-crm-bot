@@ -30,6 +30,7 @@ homegroup-crm-telegrambot/
       attendance.py        — /attendance + auto-trigger (inline FSM flow)
       plans.py             — /plan (перегляд плану в груповому чаті)
       group_events.py      — my_chat_member: при вступі бота в групу надсилає chat ID
+      reschedule.py        — /reschedule + кнопка під повідомленням про накладку: перенесення домашки
       stats.py             — /stats (статистика: 2 сторінки, перемикач місяців)
       private.py           — приватний чат: Відмітка присутніх, пріоритет prevScheduledMeetingDate
       private_plan.py      — приватний чат: Plan (перегляд + повний inline редактор)
@@ -74,7 +75,7 @@ homegroup-crm-telegrambot/
 - `record_attendance(...)`, `save_attendance_meta(...)`
 - `get_attendance(group_id, date)` → AttendanceResponse[] (для pre-load існуючих відміток)
 - `get_attendance_summary(group_id)` → AttendanceSummary[] (для списку минулих дат)
-- `skip_meeting(group_id)`, `set_next_meeting(group_id, date)`
+- `skip_meeting(group_id)`, `set_next_meeting(group_id, date, old_date)`, `get_move_options(group_id)`
 - `get_group_needs(group_id)` → GroupNeedDto[]
 - `update_need(group_id, need_id, payload)` → оновити статус/поля потреби
 - `create_need(group_id, payload)` → створити потребу
@@ -111,7 +112,7 @@ homegroup-crm-telegrambot/
 перехоплює будь-який приватний текст. Усі більш специфічні хендлери мають бути до нього:
 ```
 common → help_handler → notif → profile → home_group → needs → member_thanks →
-members → home_group_events → private_plan → private → attendance → plans →
+members → home_group_events → private_plan → private → attendance → plans → reschedule →
 group_events → stats → record_needs → anon_poll (LAST)
 ```
 
@@ -247,6 +248,7 @@ Middleware автоматично персистить `chat_id` при кожн
 - `rn_*` — record_needs.py (запис потреб, session-based: `rn_{sid}_*`)
 - `th_*` — member_thanks.py (подяка за молитву)
 - `ap_*` — anon_poll.py (анонімне опитування: `ap_cancel`, `ap_go_{group_id}_{dest_chat_id}`)
+- `mv_*` — reschedule.py (дати зберігаються в кнопках, стану в пам'яті немає)
 - `help_*` — help_handler.py
 - `notif_*` — notif.py (сповіщення)
 
@@ -291,6 +293,7 @@ PUT  /api/v1/admins/:id/profile
 PUT  /api/v1/admins/:id/telegram-chat-id
 PUT  /api/v1/groups/:id/next-meeting
 PUT  /api/v1/groups/:id/skip-meeting
+GET  /api/v1/groups/:id/move-options
 POST /api/v1/attendance
 POST /api/v1/attendance/meta
 GET/PUT /api/v1/groups/:id/notif-settings
@@ -369,6 +372,8 @@ docker compose logs -f bot
 - [x] find_person_by_telegram(): скіпає isAdmin=True
 - [x] Вітання /start показує домашку: 🏠 Твоя домашка: <name>
 - [x] Клавіатура члена: Рандомна потреба / Подякувати за молитву / Додати потребу
+
+- [x] /reschedule (чат лідерів) — вибір дня з позначками накладок, підтвердження, план переїжджає разом
 
 ## TODO
 

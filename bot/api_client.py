@@ -104,8 +104,15 @@ class ApiClient:
     async def skip_meeting(self, group_id: int) -> dict:
         return await self._put(f"/api/v1/groups/{group_id}/skip-meeting")
 
-    async def set_next_meeting(self, group_id: int, date: str) -> None:
-        await self._put(f"/api/v1/groups/{group_id}/next-meeting", json={"date": date})
+    async def set_next_meeting(self, group_id: int, date: str, old_date: str) -> None:
+        """Moves the meeting from old_date together with its plan and room booking."""
+        await self._put(
+            f"/api/v1/groups/{group_id}/next-meeting", json={"date": date, "oldDate": old_date},
+        )
+
+    async def get_move_options(self, group_id: int) -> dict:
+        """{nextMeetingDate, meetingTime, days: [{date, conflicts, replacesMeetingDate}]}"""
+        return await self._get(f"/api/v1/groups/{group_id}/move-options")
 
     async def get_group_events(self, group_id: int) -> list:
         return await self._get(f"/api/v1/groups/{group_id}/events")

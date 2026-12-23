@@ -50,7 +50,7 @@ def _page2_text(stats: dict, period: str) -> str:
         absent = total - present
         line = f"{p['fullName']}: {present} з {total} зустрічей"
         if absent > 4:
-            line += f" (не було {absent} останніх разів ⚠️)"
+            line += f" (пропущено {absent} ⚠️)"
         lines.append(line)
     return "\n".join(lines)
 
@@ -59,7 +59,7 @@ def _cb(group_id: int, period: str, page: int) -> str:
     return f"st_{group_id}_{period}_{page}"
 
 
-def _keyboard(group_id: int, period: str, page: int) -> InlineKeyboardMarkup:
+def _keyboard(group_id: int, period: str, page: int, is_private: bool) -> InlineKeyboardMarkup:
     def period_btn(p: str) -> InlineKeyboardButton:
         label = f"· {p} ·" if p == period else p
         return InlineKeyboardButton(text=label, callback_data=_cb(group_id, p, page))
@@ -77,19 +77,18 @@ def _keyboard(group_id: int, period: str, page: int) -> InlineKeyboardMarkup:
             callback_data=_cb(group_id, period, 1),
         )
 
-    return InlineKeyboardMarkup(inline_keyboard=[
-        period_row,
-        [nav],
-        [InlineKeyboardButton(text="← Домашка", callback_data="hg_overview")],
-    ])
+    rows = [period_row, [nav]]
+    if is_private:  # the Домашка menu exists only in private chats
+        rows.append([InlineKeyboardButton(text="← Домашка", callback_data="hg_overview")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 async def _render(
-    bot: Bot, chat_id: int, message_id: int, group_id: int, period: str, page: int
+    bot: Bot, chat_id: int, message_id: int, group_id: int, period: str, page: int, is_private: bool
 ) -> None:
     stats = await api_client.get_group_stats(group_id, period)
     text = _page1_text(stats, period) if page == 1 else _page2_text(stats, period)
-    await bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id, reply_markup=_keyboard(group_id, period, page))
+    await bot.edit_message_text(text=text, chat_id=chat_id, message_id=message_id, reply_markup=_keyboard(group_id, period, page, is_private))
 
 
 @router.message(Command("stats"))
@@ -107,7 +106,7 @@ async def cmd_stats(message: Message, bot: Bot) -> None:
     page = 1
     stats = await api_client.get_group_stats(group_id, period)
     text = _page1_text(stats, period)
-    await message.answer(text, reply_markup=_keyboard(group_id, period, page))
+    await message.answer(text, reply_markup=_keyboard(group_id, period, page, message.chat.type == "private"))
 
 
 @router.callback_query(F.data.startswith("st_"))
@@ -122,7 +121,10 @@ async def cb_stats(callback: CallbackQuery, bot: Bot) -> None:
         return
 
     try:
-        await _render(bot, callback.message.chat.id, callback.message.message_id, group_id, period, page)
+        await _render(
+            bot, callback.message.chat.id, callback.message.message_id, group_id, period, page,
+            callback.message.chat.type == "private",
+        )
     except Exception as e:
         logger.exception("Stats render failed")
         await callback.answer(f"{type(e).__name__}: {str(e)[:60]}", show_alert=True)

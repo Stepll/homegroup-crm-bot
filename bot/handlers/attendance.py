@@ -380,10 +380,11 @@ async def cb_done(callback: CallbackQuery) -> None:
 @router.callback_query(F.data.startswith("att_guests_"))
 async def cb_guests(callback: CallbackQuery, bot: Bot) -> None:
     chat_id = callback.message.chat.id
-    session = sessions.pop(chat_id, None)
+    session = sessions.get(chat_id)
     if not session or session.state != "guests":
         await callback.answer()
         return
+    sessions.pop(chat_id)
 
     guest_count = int(callback.data.split("_")[2])
 
